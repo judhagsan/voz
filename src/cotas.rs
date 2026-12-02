@@ -8,8 +8,8 @@
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, TimeZone};
 use regex::Regex;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -51,8 +51,6 @@ pub struct Grupo {
 pub struct Provedor {
     pub grupos: Vec<Grupo>,
     pub erro: Option<String>,
-    /// Instante do registro quando a leitura veio do histórico local.
-    pub historico_em: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +66,6 @@ fn provedor_com_erro(erro: String) -> Provedor {
     Provedor {
         grupos: Vec::new(),
         erro: Some(erro),
-        historico_em: None,
     }
 }
 
@@ -221,7 +218,6 @@ pub fn ler_claude(texto: &str, agora: DateTime<Local>) -> Provedor {
             janelas,
         }],
         erro: None,
-        historico_em: None,
     }
 }
 
@@ -359,11 +355,7 @@ pub fn ler_antigravity(json: &str) -> Provedor {
     }
     // Mantém Argon no topo seguido por Neon/Hydrogen/Flash e pelos modelos Claude/GPT.
     grupos.sort_by_key(|g| prioridade_grupo_antigravity(&g.nome));
-    Provedor {
-        grupos,
-        erro: None,
-        historico_em: None,
-    }
+    Provedor { grupos, erro: None }
 }
 
 fn rotulo_janela_chatgpt(minutos: Option<i64>, indice: usize) -> String {
@@ -480,102 +472,7 @@ pub fn ler_chatgpt(json: &str) -> Provedor {
         // O cabeçalho do card já identifica a cota compartilhada.
         grupos[0].nome.clear();
     }
-    Provedor {
-        grupos,
-        erro: None,
-        historico_em: None,
-    }
-}
-
-fn arquivos_jsonl(dir: &Path, encontrados: &mut Vec<PathBuf>) {
-    let Ok(itens) = fs::read_dir(dir) else {
-        return;
-    };
-    for item in itens.flatten() {
-        let caminho = item.path();
-        if caminho.is_dir() {
-            arquivos_jsonl(&caminho, encontrados);
-        } else if caminho.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            encontrados.push(caminho);
-        }
-    }
-}
-
-/// Última cota que o Codex registrou numa sessão local.
-///
-/// É um fallback para quando a consulta ao app-server falha. Extrai somente
-/// cotas e datas dos eventos `token_count`; não guarda o conteúdo das conversas.
-fn ler_cota_do_historico_codex(sessoes: &Path) -> Option<Provedor> {
-    let mut arquivos = Vec::new();
-    arquivos_jsonl(sessoes, &mut arquivos);
-    arquivos.sort_by_key(|arquivo| {
-        arquivo
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-
-    let mut mais_recente: Option<Provedor> = None;
-    // Limita também os bytes lidos: uma sessão longa pode ter centenas de MB.
-    for arquivo in arquivos.iter().rev().take(12) {
-        let Ok(mut arquivo) = fs::File::open(arquivo) else {
-            continue;
-        };
-        let tamanho = arquivo.metadata().map(|m| m.len()).unwrap_or(0);
-        let inicio = tamanho.saturating_sub(2 * 1024 * 1024);
-        if arquivo.seek(SeekFrom::Start(inicio)).is_err() {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if arquivo
-            .take(tamanho - inicio)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        // Descarta a primeira linha quando a leitura começa no meio do arquivo.
-        let bytes = if inicio > 0 {
-            let Some(nova_linha) = bytes.iter().position(|b| *b == b'\n') else {
-                continue;
-            };
-            &bytes[nova_linha + 1..]
-        } else {
-            &bytes[..]
-        };
-        let conteudo = String::from_utf8_lossy(bytes);
-        for linha in conteudo.lines().rev() {
-            let Some(provedor) = ler_evento_cota_codex(linha) else {
-                continue;
-            };
-            if mais_recente
-                .as_ref()
-                .is_none_or(|anterior| provedor.historico_em > anterior.historico_em)
-            {
-                mais_recente = Some(provedor);
-            }
-            break;
-        }
-    }
-    mais_recente
-}
-
-fn ler_evento_cota_codex(linha: &str) -> Option<Provedor> {
-    let evento: serde_json::Value = serde_json::from_str(linha).ok()?;
-    if evento.get("type")?.as_str()? != "event_msg"
-        || evento.pointer("/payload/type")?.as_str()? != "token_count"
-    {
-        return None;
-    }
-    let instante = DateTime::parse_from_rfc3339(evento.get("timestamp")?.as_str()?).ok()?;
-    let quota = evento.pointer("/payload/rate_limits")?;
-    // O registro guarda a cota diretamente, enquanto o parser espera o envelope.
-    let mut provedor = ler_chatgpt(&serde_json::json!({"rate_limits": quota}).to_string());
-    if provedor.erro.is_some() {
-        return None;
-    }
-    provedor.historico_em = Some(instante.timestamp());
-    Some(provedor)
+    Provedor { grupos, erro: None }
 }
 
 fn buscar_claude(cwd: &Path) -> Provedor {
@@ -859,23 +756,11 @@ fn consultar_cotas_codex(mut filho: Child, limite: Duration) -> Result<String, S
 }
 
 fn buscar_chatgpt(cwd: &Path) -> Provedor {
-    let resultado_app =
-        match iniciar_comando("codex", &["app-server", "--listen", "stdio://"], cwd, true)
-            .and_then(|filho| consultar_cotas_codex(filho, LIMITE_COMANDO))
-        {
-            Ok(saida) => ler_chatgpt(&saida),
-            Err(e) => provedor_com_erro(e),
-        };
-    if resultado_app.erro.is_none() {
-        resultado_app
-    } else {
-        let home_codex = std::env::var_os("CODEX_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::platform::pasta_usuario().map(|p| p.join(".codex")));
-        home_codex
-            .and_then(|p| ler_cota_do_historico_codex(&p.join("sessions")))
-            .unwrap_or(resultado_app)
+    match iniciar_comando("codex", &["app-server", "--listen", "stdio://"], cwd, true)
+        .and_then(|filho| consultar_cotas_codex(filho, LIMITE_COMANDO))
+    {
+        Ok(saida) => ler_chatgpt(&saida),
+        Err(e) => provedor_com_erro(e),
     }
 }
 
@@ -886,7 +771,6 @@ fn arquivo_cache(base: &Path) -> std::path::PathBuf {
 fn provedor_para_json(p: &Provedor) -> serde_json::Value {
     serde_json::json!({
         "erro": p.erro,
-        "historico_em": p.historico_em,
         "grupos": p.grupos.iter().map(|g| serde_json::json!({
             "nome": g.nome,
             "janelas": g.janelas.iter().map(|j| serde_json::json!({
@@ -900,6 +784,10 @@ fn provedor_para_json(p: &Provedor) -> serde_json::Value {
 }
 
 fn provedor_de_json(v: &serde_json::Value) -> Option<Provedor> {
+    // Caches gravados antes da remoção do fallback de histórico não devem manter serviço inativo visível.
+    if v.get("historico_em").and_then(|h| h.as_i64()).is_some() {
+        return None;
+    }
     let mut grupos = Vec::new();
     for g in v.get("grupos")?.as_array()? {
         let mut janelas = Vec::new();
@@ -919,7 +807,6 @@ fn provedor_de_json(v: &serde_json::Value) -> Option<Provedor> {
     Some(Provedor {
         grupos,
         erro: v.get("erro").and_then(|e| e.as_str()).map(String::from),
-        historico_em: v.get("historico_em").and_then(|v| v.as_i64()),
     })
 }
 
@@ -1114,25 +1001,11 @@ fn linha_erro(erro: &str) -> String {
     format!("{FRACO}{curto:<largura$}{RESET}", largura = COL_LARGURA)
 }
 
-fn cabecalho_historico(p: &Provedor) -> Option<String> {
-    let instante = p
-        .historico_em
-        .and_then(|t| Local.timestamp_opt(t, 0).single())?;
-    Some(format!(
-        "{FRACO}Histórico de {:<largura$}{RESET}",
-        instante.format("%d/%m %H:%M"),
-        largura = COL_LARGURA.saturating_sub(13)
-    ))
-}
-
 fn colunas_simples(p: &Provedor, agora: DateTime<Local>) -> Vec<String> {
     if let Some(erro) = &p.erro {
         return vec![linha_erro(erro)];
     }
     let mut linhas = Vec::new();
-    if let Some(hist) = cabecalho_historico(p) {
-        linhas.push(hist);
-    }
     for g in &p.grupos {
         for j in &g.janelas {
             linhas.push(format_item_coluna(&j.rotulo, j, agora));
@@ -1168,9 +1041,6 @@ fn colunas_antigravity(p: &Provedor, agora: DateTime<Local>) -> Vec<String> {
         return vec![linha_erro(erro)];
     }
     let mut linhas = Vec::new();
-    if let Some(hist) = cabecalho_historico(p) {
-        linhas.push(hist);
-    }
 
     // 1. Argon Assinatura (somente quando vier em grupo isolado)
     if let Some(g_argon) = p.grupos.iter().find(|g| eh_argon_isolado(&g.nome)) {
@@ -1360,7 +1230,7 @@ What's contributing to your usage?";
 
     const CHATGPT: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1793261400},"secondary":{"usedPercent":71,"windowDurationMins":10080,"resetsAt":1793628000}},"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1793261400},"secondary":{"usedPercent":71,"windowDurationMins":10080,"resetsAt":1793628000}}}}}"#;
 
-    const CHATGPT_HISTORICO: &str = r#"{"rate_limits":{"primary":{"used_percent":52.0,"window_minutes":43200,"resets_at":1796145972},"secondary":null}}"#;
+    const CHATGPT_SNAKE_CASE: &str = r#"{"rate_limits":{"primary":{"used_percent":52.0,"window_minutes":43200,"resets_at":1796145972},"secondary":null}}"#;
 
     #[test]
     fn test_ler_claude_le_percentual_usado() {
@@ -1463,66 +1333,13 @@ What's contributing to your usage?";
     }
 
     #[test]
-    fn test_ler_chatgpt_aceita_registro_local_do_codex() {
-        let p = ler_chatgpt(CHATGPT_HISTORICO);
+    fn test_ler_chatgpt_aceita_campos_snake_case() {
+        let p = ler_chatgpt(CHATGPT_SNAKE_CASE);
         assert_eq!(p.erro, None);
         let j = &p.grupos[0].janelas;
         assert_eq!(j.len(), 1);
         assert_eq!((j[0].rotulo.as_str(), j[0].usado), ("30 dias", 52));
         assert_eq!(j[0].renova, Some(1_796_145_972));
-    }
-
-    fn evento_cota(instante: &str, usado: u32) -> String {
-        serde_json::json!({
-            "type": "event_msg", "timestamp": instante,
-            "payload": {"type": "token_count", "info": {"total_token_usage": {}},
-                "rate_limits": {"primary": {"used_percent": usado, "window_minutes": 300}}}
-        })
-        .to_string()
-    }
-
-    #[test]
-    fn test_historico_le_envelope_real_e_preserva_data() {
-        let p = ler_evento_cota_codex(&evento_cota("2026-11-01T17:46:21.437Z", 13)).unwrap();
-        assert_eq!(p.grupos[0].janelas[0].usado, 13);
-        assert_eq!(p.historico_em, Some(1_793_555_181));
-        assert_eq!(provedor_de_json(&provedor_para_json(&p)), Some(p.clone()));
-        let linhas = linhas_provedor(&p, em(2026, 11, 1, 15, 0));
-        assert!(linhas[0].contains("Histórico de"));
-        assert!(linhas
-            .iter()
-            .all(|l| largura_visivel(l) == LARGURA_CARD + 4));
-    }
-
-    #[test]
-    fn test_historico_ignora_eventos_sem_cota_ou_com_outro_tipo() {
-        assert!(ler_evento_cota_codex("{incompleto").is_none());
-        let mut evento: serde_json::Value =
-            serde_json::from_str(&evento_cota("2026-11-01T17:46:21Z", 13)).unwrap();
-        evento["payload"]["type"] = serde_json::json!("agent_message");
-        assert!(ler_evento_cota_codex(&evento.to_string()).is_none());
-        evento["payload"]["type"] = serde_json::json!("token_count");
-        evento["payload"]["rate_limits"] = serde_json::Value::Null;
-        assert!(ler_evento_cota_codex(&evento.to_string()).is_none());
-    }
-
-    #[test]
-    fn test_historico_escolhe_data_do_evento_em_qualquer_projeto() {
-        let pasta = std::env::temp_dir().join(format!("voz-historico-{}", std::process::id()));
-        fs::create_dir_all(pasta.join("2026/11/01")).unwrap();
-        fs::write(
-            pasta.join("2026/11/01/atual.jsonl"),
-            format!("{}\n{{parcial", evento_cota("2026-11-01T17:46:21Z", 13)),
-        )
-        .unwrap();
-        fs::write(
-            pasta.join("antiga.jsonl"),
-            evento_cota("2026-11-01T17:40:00Z", 1),
-        )
-        .unwrap();
-        let p = ler_cota_do_historico_codex(&pasta).unwrap();
-        assert_eq!(p.grupos[0].janelas[0].usado, 13);
-        fs::remove_dir_all(pasta).unwrap();
     }
 
     fn servidor_falso(script: &str, limite: Duration) -> Result<String, String> {
@@ -1569,6 +1386,42 @@ sys.stdin.read()
     }
 
     #[test]
+    fn test_codex_sem_licenca_ou_sem_janelas_fica_inativo_no_card() {
+        let erro = servidor_falso(
+            r#"
+import json, sys
+assert json.loads(sys.stdin.readline())['method'] == 'initialize'
+print(json.dumps({'id': 1, 'result': {}}))
+assert json.loads(sys.stdin.readline())['method'] == 'initialized'
+assert json.loads(sys.stdin.readline())['method'] == 'account/rateLimits/read'
+print(json.dumps({'id': 2, 'error': {'code': -32603, 'message': '401 Unauthorized: token_expired'}}))
+sys.stdin.read()
+"#,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        let sem_licenca = provedor_com_erro(erro);
+        assert!(!provedor_ativo(&sem_licenca));
+
+        let sem_janelas = ler_chatgpt(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":null,"secondary":null,"planType":"free"}}}"#,
+        );
+        assert!(sem_janelas.erro.is_some());
+        assert!(!provedor_ativo(&sem_janelas));
+
+        let agora = em(2026, 12, 2, 11, 20);
+        let cotas = Cotas {
+            claude: provedor_com_erro("sem percentuais no /usage".to_string()),
+            antigravity: ler_antigravity(QUOTA),
+            chatgpt: sem_licenca,
+            lido_em: agora.timestamp(),
+        };
+        let card = renderizar_card(Some(&cotas), agora);
+        assert!(!card.iter().any(|l| l.contains("ChatGPT / Codex")));
+        assert!(card.iter().any(|l| l.contains("Antigravity")));
+    }
+
+    #[test]
     fn test_codex_tem_prazo_e_trata_saida_sem_resposta() {
         let inicio = Instant::now();
         assert!(
@@ -1611,6 +1464,15 @@ sys.stdin.read()
         fs::write(
             arquivo_cache(&pasta),
             format!(r#"{{"lido_em":1,"claude":{grupo_livre},"antigravity":{grupo_livre}}}"#),
+        )
+        .unwrap();
+        assert_eq!(ler_cache(&pasta), None);
+        // Cache antigo com fallback de histórico local também deve ser descartado.
+        let grupo_ok = r#"{"erro":null,"grupos":[{"nome":"","janelas":[{"rotulo":"5h","usado":4,"renova":null}]}]}"#;
+        let grupo_historico = r#"{"erro":null,"historico_em":1795655653,"grupos":[{"nome":"","janelas":[{"rotulo":"5h","usado":99,"renova":null}]}]}"#;
+        fs::write(
+            arquivo_cache(&pasta),
+            format!(r#"{{"lido_em":1,"claude":{grupo_ok},"antigravity":{grupo_ok},"chatgpt":{grupo_historico}}}"#),
         )
         .unwrap();
         assert_eq!(ler_cache(&pasta), None);
@@ -1729,7 +1591,6 @@ sys.stdin.read()
             chatgpt: Provedor {
                 grupos: Vec::new(),
                 erro: None,
-                historico_em: None,
             },
             lido_em: agora.timestamp(),
         };
