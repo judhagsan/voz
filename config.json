@@ -22,9 +22,9 @@
   "api_gemini": {
     "ativo": true,
     "limite": 90.0,
-    "usado_inicial": 19.24,
+    "usado_inicial": 0.0,
     "moeda": "R$",
-    "cotacao_usd": 5.935,
-    "data_inicio": "2026-12-18T12:56:07Z"
+    "cotacao_usd": 6.32,
+    "data_inicio": "2026-12-18T12:27:00Z"
   }
 }
