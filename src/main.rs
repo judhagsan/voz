@@ -5,6 +5,7 @@ mod cotas;
 mod edge;
 mod fala;
 mod fonetica;
+mod gemini_api;
 mod narrar;
 mod painel;
 mod platform;

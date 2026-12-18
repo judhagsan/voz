@@ -670,30 +670,47 @@ fn buscar_antigravity(base: &Path, cwd: &Path) -> Provedor {
         Err(e) => provedor_com_erro(e),
     };
 
-    if let Ok(cfg_texto) = fs::read_to_string(base.join("config.json")) {
-        if let Ok(cfg_json) = serde_json::from_str::<serde_json::Value>(&cfg_texto) {
-            if let Some(cfg_creditos) = ConfigCreditosGcp::de_json(cfg_json.get("creditos_gcp")) {
-                let gasto_incremental = crate::platform::pasta_usuario()
-                    .map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
-                    .map(|p| {
-                        calcular_gasto_argon_incremental(
-                            &p,
-                            cfg_creditos.data_inicio,
-                            cfg_creditos.cotacao_usd,
-                        )
-                    })
-                    .unwrap_or(0.0);
+    let cfg_json = crate::gemini_api::ler_config_json(base);
+    let usa_api_gemini_explicito = cfg_json
+        .as_ref()
+        .and_then(|v| v.get("api_gemini"))
+        .is_some();
 
-                let grupo = criar_grupo_creditos_gcp(&cfg_creditos, gasto_incremental);
-                if prov.grupos.is_empty() {
-                    prov.erro = None;
-                }
-                if let Some(pos) = prov.grupos.iter().position(|g| g.nome.contains("Argon")) {
-                    prov.grupos.insert(pos + 1, grupo);
-                } else {
-                    prov.grupos.insert(0, grupo);
-                }
+    let mut usou_creditos_legado = false;
+    if !usa_api_gemini_explicito {
+        if let Some(cfg_creditos) =
+            ConfigCreditosGcp::de_json(cfg_json.as_ref().and_then(|v| v.get("creditos_gcp")))
+        {
+            usou_creditos_legado = true;
+            let gasto_incremental = crate::platform::pasta_usuario()
+                .map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
+                .map(|p| {
+                    calcular_gasto_argon_incremental(
+                        &p,
+                        cfg_creditos.data_inicio,
+                        cfg_creditos.cotacao_usd,
+                    )
+                })
+                .unwrap_or(0.0);
+
+            let grupo = criar_grupo_creditos_gcp(&cfg_creditos, gasto_incremental);
+            if prov.grupos.is_empty() {
+                prov.erro = None;
             }
+            if let Some(pos) = prov.grupos.iter().position(|g| g.nome.contains("Argon")) {
+                prov.grupos.insert(pos + 1, grupo);
+            } else {
+                prov.grupos.insert(0, grupo);
+            }
+        }
+    }
+
+    if !usou_creditos_legado {
+        if let Some(grupo_api) = crate::gemini_api::consultar_grupo_api_gemini(base, Local::now()) {
+            if prov.grupos.is_empty() {
+                prov.erro = None;
+            }
+            prov.grupos.push(grupo_api);
         }
     }
 
@@ -859,13 +876,33 @@ pub fn fresca(base: &Path, cotas: &Cotas) -> bool {
     }
     if let Ok(cfg_texto) = fs::read_to_string(base.join("config.json")) {
         if let Ok(cfg_json) = serde_json::from_str::<serde_json::Value>(&cfg_texto) {
-            if ConfigCreditosGcp::de_json(cfg_json.get("creditos_gcp")).is_some() {
+            let api_gemini = cfg_json.get("api_gemini");
+            if api_gemini.is_none()
+                && ConfigCreditosGcp::de_json(cfg_json.get("creditos_gcp")).is_some()
+            {
                 let tem_creditos = cotas
                     .antigravity
                     .grupos
                     .iter()
                     .any(|g| g.nome.contains("Argon (API GCP)"));
                 if !tem_creditos {
+                    return false;
+                }
+            }
+            if let Some(bloco) = api_gemini {
+                let cfg = crate::gemini_api::ConfigApiGemini::de_json(Some(bloco));
+                let presente = cotas
+                    .antigravity
+                    .grupos
+                    .iter()
+                    .any(|g| g.nome == "API" || g.nome == "Gemini API");
+                if cfg.ativo == Some(false) && presente {
+                    return false;
+                }
+                if cfg.ativo != Some(false)
+                    && !presente
+                    && crate::gemini_api::deve_estar_ativo(base)
+                {
                     return false;
                 }
             }
@@ -904,7 +941,10 @@ pub fn atualizar(base: &Path) -> Cotas {
 /// Usa o cache se ainda vale; senão consulta de novo.
 pub fn obter(base: &Path) -> Cotas {
     match ler_cache(base) {
-        Some(c) if fresca(base, &c) => c,
+        Some(mut c) if fresca(base, &c) => {
+            crate::gemini_api::atualizar_grupo_no_provedor(base, &mut c.antigravity, Local::now());
+            c
+        }
         _ => atualizar(base),
     }
 }
@@ -981,12 +1021,15 @@ fn format_item_coluna(rotulo: &str, j: &Janela, agora: DateTime<Local>) -> Strin
     }
     let mut direita = match &j.detalhe {
         Some(d) => {
-            if let Some(pos) = d.find(',') {
-                d[..pos].trim().to_string()
-            } else if let Some(pos) = d.find('.') {
-                d[..pos].trim().to_string()
+            let sem_sufixo = d.strip_suffix(" livre").unwrap_or(d);
+            if sem_sufixo.chars().count() <= 7 {
+                sem_sufixo.to_string()
+            } else if let Some(pos) = sem_sufixo.find(',') {
+                sem_sufixo[..pos].trim().to_string()
+            } else if let Some(pos) = sem_sufixo.find('.') {
+                sem_sufixo[..pos].trim().to_string()
             } else {
-                d.clone()
+                sem_sufixo.to_string()
             }
         }
         None => j
@@ -1005,6 +1048,24 @@ fn format_item_coluna(rotulo: &str, j: &Janela, agora: DateTime<Local>) -> Strin
         cor_nivel(j.usado),
         j.usado
     )
+}
+
+fn format_item_texto(rotulo: &str, texto: &str) -> String {
+    let mut r = rotulo.to_string();
+    if r.chars().count() > LARGURA_ROTULO {
+        r = r.chars().take(LARGURA_ROTULO - 1).collect();
+        r.push('…');
+    }
+    let max_texto = COL_LARGURA.saturating_sub(LARGURA_ROTULO + 1);
+    let limpo: String = texto.chars().take(max_texto).collect();
+    if let Some((valor, resto)) = limpo.split_once(" · ") {
+        format!(
+            "{:<LARGURA_ROTULO$} {VERDE}{valor}{RESET} {FRACO}· {resto}{RESET}",
+            r
+        )
+    } else {
+        format!("{:<LARGURA_ROTULO$} {FRACO}{limpo}{RESET}", r)
+    }
 }
 
 fn linha_erro(erro: &str) -> String {
@@ -1058,8 +1119,12 @@ fn colunas_antigravity(p: &Provedor, agora: DateTime<Local>) -> Vec<String> {
         adicionar_janelas_grupo(&mut linhas, g_argon, "Argon", "Argon Sem", agora);
     }
 
-    // 2. Argon API
-    if let Some(g_api) = p.grupos.iter().find(|g| g.nome.contains("API")) {
+    // 2. Argon API (legado)
+    if let Some(g_api) = p
+        .grupos
+        .iter()
+        .find(|g| g.nome.contains("Argon") && g.nome.contains("API"))
+    {
         if let Some(j) = g_api.janelas.first() {
             linhas.push(format_item_coluna("Argon API", j, agora));
         }
@@ -1095,6 +1160,21 @@ fn colunas_antigravity(p: &Provedor, agora: DateTime<Local>) -> Vec<String> {
         }
     }
 
+    // 5. API (uso local via agy -api)
+    if let Some(g_api) = p
+        .grupos
+        .iter()
+        .find(|g| g.nome == "API" || g.nome == "Gemini API")
+    {
+        if let Some(j) = g_api.janelas.first() {
+            if j.rotulo == "Gasto" || j.rotulo == "Grátis" {
+                linhas.push(format_item_texto("API", j.detalhe.as_deref().unwrap_or("")));
+            } else {
+                linhas.push(format_item_coluna("API", j, agora));
+            }
+        }
+    }
+
     // Fallback para outros grupos desconhecidos
     for g in &p.grupos {
         let eh_conhecido = eh_argon_isolado(&g.nome)
@@ -1121,34 +1201,23 @@ fn linhas_provedor(p: &Provedor, agora: DateTime<Local>) -> Vec<String> {
         .collect()
 }
 
-fn card_mensagem(mensagem: &str, rodape: Option<&str>) -> Vec<String> {
+fn card_mensagem(mensagem: &str) -> Vec<String> {
     let borda = "─".repeat(COL_LARGURA);
-    let mut linhas = vec![
+    vec![
         format!("╭─{borda}─╮"),
         format!(
             "│ {} │",
             alinhar(&format!("{FRACO}{mensagem}{RESET}"), COL_LARGURA)
         ),
-    ];
-    if let Some(r) = rodape.filter(|s| !s.is_empty()) {
-        let espaco = COL_LARGURA.saturating_sub(r.chars().count());
-        linhas.push(format!("│ {}{FRACO}{r}{RESET} │", " ".repeat(espaco)));
-    }
-    linhas.push(format!("╰─{borda}─╯"));
-    linhas
+        format!("╰─{borda}─╯"),
+    ]
 }
 
 /// Card de cotas dos agentes em colunas dinâmicas conforme serviços ativos.
 pub fn renderizar_card(cotas: Option<&Cotas>, agora: DateTime<Local>) -> Vec<String> {
     let Some(c) = cotas else {
-        return card_mensagem("Lendo as cotas dos agentes…", None);
+        return card_mensagem("Lendo as cotas dos agentes…");
     };
-
-    let lido = Local
-        .timestamp_opt(c.lido_em, 0)
-        .single()
-        .map(|d| format!("lido às {}", d.format("%H:%M")))
-        .unwrap_or_default();
 
     let mut colunas: Vec<(&str, &str, Vec<String>)> = Vec::new();
     if provedor_ativo(&c.claude) {
@@ -1166,10 +1235,7 @@ pub fn renderizar_card(cotas: Option<&Cotas>, agora: DateTime<Local>) -> Vec<Str
     }
 
     if colunas.is_empty() {
-        return card_mensagem(
-            "Nenhum serviço ativo no momento.",
-            (!lido.is_empty()).then_some(lido.as_str()),
-        );
+        return card_mensagem("Nenhum serviço ativo no momento.");
     }
 
     let bordas: Vec<String> = (0..colunas.len())
@@ -1186,20 +1252,8 @@ pub fn renderizar_card(cotas: Option<&Cotas>, agora: DateTime<Local>) -> Vec<Str
         format!("├─{}─┤", bordas.join("─┼─")),
     ];
 
-    let mut linhas_cols: Vec<Vec<String>> = colunas.into_iter().map(|(_, _, l)| l).collect();
-    let mut total_linhas = linhas_cols.iter().map(Vec::len).max().unwrap_or(0).max(4);
-    if let Some(ultima) = linhas_cols.last_mut() {
-        if ultima.len() == total_linhas && !lido.is_empty() {
-            total_linhas += 1;
-        }
-        while ultima.len() < total_linhas.saturating_sub(1) {
-            ultima.push(" ".repeat(COL_LARGURA));
-        }
-        if ultima.len() < total_linhas {
-            let espaco = COL_LARGURA.saturating_sub(lido.chars().count());
-            ultima.push(format!("{}{FRACO}{lido}{RESET}", " ".repeat(espaco)));
-        }
-    }
+    let linhas_cols: Vec<Vec<String>> = colunas.into_iter().map(|(_, _, l)| l).collect();
+    let total_linhas = linhas_cols.iter().map(Vec::len).max().unwrap_or(0).max(1);
 
     for i in 0..total_linhas {
         let celulas: Vec<String> = linhas_cols
@@ -1518,6 +1572,8 @@ sys.stdin.read()
 
     #[test]
     fn test_cache_fresco_com_servico_inativo_e_invalido_sem_ativos() {
+        let pasta = std::env::temp_dir().join(format!("voz-fresca-limpa-{}", std::process::id()));
+        fs::create_dir_all(&pasta).unwrap();
         let agora = Local::now().timestamp();
         let com_inativo = Cotas {
             claude: provedor_com_erro("sem percentuais no /usage".to_string()),
@@ -1525,13 +1581,13 @@ sys.stdin.read()
             chatgpt: ler_chatgpt(CHATGPT),
             lido_em: agora,
         };
-        assert!(fresca(Path::new("."), &com_inativo));
+        assert!(fresca(&pasta, &com_inativo));
 
         let expirado = Cotas {
             lido_em: agora - VALIDADE_SEG - 1,
             ..com_inativo
         };
-        assert!(!fresca(Path::new("."), &expirado));
+        assert!(!fresca(&pasta, &expirado));
 
         let todos_inativos = Cotas {
             claude: provedor_com_erro("indisponível".to_string()),
@@ -1539,7 +1595,8 @@ sys.stdin.read()
             chatgpt: provedor_com_erro("codex não encontrado".to_string()),
             lido_em: agora,
         };
-        assert!(!fresca(Path::new("."), &todos_inativos));
+        assert!(!fresca(&pasta, &todos_inativos));
+        let _ = fs::remove_dir_all(&pasta);
     }
 
     #[test]
@@ -1651,18 +1708,18 @@ sys.stdin.read()
             .any(|l| l.contains("sem percentuais no /usage")));
         assert!(card_dois.iter().any(|l| l.contains("Antigravity")));
         assert!(card_dois.iter().any(|l| l.contains("ChatGPT / Codex")));
-        assert!(card_dois.iter().any(|l| l.contains("lido às")));
+        assert!(!card_dois.iter().any(|l| l.contains("lido às")));
 
         let card_um = &casos[2].0;
         assert!(card_um.iter().any(|l| l.contains("Antigravity")));
         assert!(card_um.iter().any(|l| l.contains("Argon Sem")));
-        assert!(card_um.iter().any(|l| l.contains("lido às")));
+        assert!(!card_um.iter().any(|l| l.contains("lido às")));
 
         let card_zero = &casos[3].0;
         assert!(card_zero
             .iter()
             .any(|l| l.contains("Nenhum serviço ativo no momento.")));
-        assert!(card_zero.iter().any(|l| l.contains("lido às")));
+        assert!(!card_zero.iter().any(|l| l.contains("lido às")));
     }
 
     #[test]
@@ -2068,5 +2125,129 @@ sys.stdin.read()
         assert!(linha_5h.contains("15%"), "{linha_5h}");
         assert!(linha_sem.contains("40%"), "{linha_sem}");
         assert!(!card.iter().any(|l| l.contains('…')));
+    }
+
+    #[test]
+    fn test_card_com_gemini_api_sem_teto_e_com_teto_largura_constante() {
+        let agora = em(2026, 12, 18, 9, 50);
+        let resumo = crate::gemini_api::ResumoUsoApi {
+            requisicoes: 64,
+            tokens_entrada: 250_000,
+            tokens_saida: 35_000,
+            tokens_cache: 4_750_000,
+            custo_usd: 1.91,
+        };
+
+        let mut agy_sem_teto = ler_antigravity(QUOTA_NEON);
+        let cfg_livre = crate::gemini_api::ConfigApiGemini::de_json(None);
+        agy_sem_teto
+            .grupos
+            .push(crate::gemini_api::criar_grupo_api_gemini(
+                &cfg_livre, &resumo, 0.0, false,
+            ));
+
+        let cotas_sem_teto = Cotas {
+            claude: ler_claude(USAGE, agora),
+            antigravity: agy_sem_teto,
+            chatgpt: provedor_com_erro("inativo".to_string()),
+            lido_em: agora.timestamp(),
+        };
+        let card_livre = renderizar_card(Some(&cotas_sem_teto), agora);
+        let larguras: HashSet<usize> = card_livre.iter().map(|l| largura_visivel(l)).collect();
+        assert_eq!(larguras, HashSet::from([75]), "{card_livre:#?}");
+        let linha_api = card_livre
+            .iter()
+            .find(|l| l.contains("│ API "))
+            .expect("deve exibir API");
+        assert!(linha_api.contains("~$ 1,91"), "{linha_api}");
+        assert!(linha_api.contains("64 req (mês)"), "{linha_api}");
+        assert!(!linha_api.contains("Gemini API"));
+        assert!(!linha_api.contains('%'));
+        assert!(!card_livre.iter().any(|l| l.contains('…')));
+
+        let mut agy_com_teto = ler_antigravity(QUOTA_NEON);
+        let cfg_teto_json = serde_json::json!({
+            "ativo": true,
+            "limite": 90.0,
+            "usado_inicial": 19.24,
+            "moeda": "R$",
+            "cotacao_usd": 5.935
+        });
+        let cfg_teto = crate::gemini_api::ConfigApiGemini::de_json(Some(&cfg_teto_json));
+        agy_com_teto
+            .grupos
+            .push(crate::gemini_api::criar_grupo_api_gemini(
+                &cfg_teto,
+                &crate::gemini_api::ResumoUsoApi::default(),
+                cfg_teto.usado_inicial,
+                true,
+            ));
+        let cotas_com_teto = Cotas {
+            claude: ler_claude(USAGE, agora),
+            antigravity: agy_com_teto,
+            chatgpt: provedor_com_erro("inativo".to_string()),
+            lido_em: agora.timestamp(),
+        };
+        let card_teto = renderizar_card(Some(&cotas_com_teto), agora);
+        let larguras_teto: HashSet<usize> = card_teto.iter().map(|l| largura_visivel(l)).collect();
+        assert_eq!(larguras_teto, HashSet::from([75]), "{card_teto:#?}");
+        let linha_teto = card_teto
+            .iter()
+            .find(|l| l.contains("│ API "))
+            .expect("deve exibir API com barra");
+        assert!(linha_teto.contains("21%"), "{linha_teto}");
+        assert!(linha_teto.contains("R$19,24"), "{linha_teto}");
+        assert!(!linha_teto.contains("Gemini API"));
+    }
+
+    #[test]
+    fn test_fresca_invalida_quando_api_gemini_ativada_ou_desativada() {
+        let pasta = std::env::temp_dir().join(format!("voz-fresca-api-{}", std::process::id()));
+        fs::create_dir_all(&pasta).unwrap();
+        fs::write(
+            pasta.join("config.json"),
+            serde_json::json!({
+                "api_gemini": {
+                    "ativo": true,
+                    "limite_usd": 20.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let agora = Local::now().timestamp();
+        let sem_api = Cotas {
+            claude: ler_claude(USAGE, em(2026, 12, 18, 9, 50)),
+            antigravity: ler_antigravity(QUOTA),
+            chatgpt: provedor_com_erro("inativo".to_string()),
+            lido_em: agora,
+        };
+        assert!(!fresca(&pasta, &sem_api));
+
+        let mut agy_com_api = ler_antigravity(QUOTA);
+        let cfg = crate::gemini_api::ConfigApiGemini::de_json(None);
+        agy_com_api
+            .grupos
+            .push(crate::gemini_api::criar_grupo_api_gemini(
+                &cfg,
+                &crate::gemini_api::ResumoUsoApi::default(),
+                0.0,
+                false,
+            ));
+        let com_api = Cotas {
+            antigravity: agy_com_api,
+            ..sem_api
+        };
+        assert!(fresca(&pasta, &com_api));
+
+        fs::write(
+            pasta.join("config.json"),
+            serde_json::json!({"api_gemini": {"ativo": false}}).to_string(),
+        )
+        .unwrap();
+        assert!(!fresca(&pasta, &com_api));
+
+        let _ = fs::remove_dir_all(&pasta);
     }
 }

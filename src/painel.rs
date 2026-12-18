@@ -1,3 +1,4 @@
+use chrono::TimeZone;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -414,7 +415,11 @@ fn formatar_pr(d: &RepoStatus) -> String {
     format!("{AZUL}{}{RESET}", partes.join(", "))
 }
 
-pub fn renderizar_quadro_repos(dados: &[RepoStatus], apenas_ativos: bool) -> Vec<String> {
+pub fn renderizar_quadro_repos(
+    dados: &[RepoStatus],
+    apenas_ativos: bool,
+    lido_em: Option<i64>,
+) -> Vec<String> {
     let exibidos: Vec<&RepoStatus> = if apenas_ativos {
         dados.iter().filter(|d| d.em_andamento).collect()
     } else {
@@ -455,15 +460,39 @@ pub fn renderizar_quadro_repos(dados: &[RepoStatus], apenas_ativos: bool) -> Vec
         linhas_formatadas.push((col0, col1, col2, col3));
     }
 
-    let largura_interna: usize = larguras.iter().sum::<usize>() + 3 * (larguras.len() - 1);
     let ativos = dados.iter().filter(|d| d.em_andamento).count();
     let titulo_esq = format!(
         "{NEGRITO}VOZ{RESET} · {ativos} em andamento de {} repositórios",
         dados.len()
     );
+    let titulo_dir = lido_em
+        .and_then(|ts| chrono::Local.timestamp_opt(ts, 0).single())
+        .map(|d| format!("lido às {}", d.format("%H:%M")))
+        .unwrap_or_default();
+
+    let min_largura_titulo = if titulo_dir.is_empty() {
+        largura_visivel(&titulo_esq)
+    } else {
+        largura_visivel(&titulo_esq) + 2 + titulo_dir.chars().count()
+    };
+    let largura_atual: usize = larguras.iter().sum::<usize>() + 3 * (larguras.len() - 1);
+    if min_largura_titulo > largura_atual {
+        larguras[3] += min_largura_titulo - largura_atual;
+    }
+    let largura_interna: usize = larguras.iter().sum::<usize>() + 3 * (larguras.len() - 1);
 
     let topo_caixa = format!("╭─{}─╮", "─".repeat(largura_interna));
-    let linha_titulo = format!("│ {} │", alinhar(&titulo_esq, largura_interna));
+    let linha_titulo = if titulo_dir.is_empty() {
+        format!("│ {} │", alinhar(&titulo_esq, largura_interna))
+    } else {
+        let espaco = largura_interna
+            .saturating_sub(largura_visivel(&titulo_esq) + titulo_dir.chars().count());
+        format!(
+            "│ {}{}{FRACO}{titulo_dir}{RESET} │",
+            titulo_esq,
+            " ".repeat(espaco)
+        )
+    };
     let meio_titulo = format!(
         "├─{}─┤",
         larguras
@@ -533,7 +562,7 @@ pub fn renderizar_quadro(
     cotas: Option<&crate::cotas::Cotas>,
     largura_tela: Option<usize>,
 ) -> String {
-    let linhas_esq = renderizar_quadro_repos(dados, apenas_ativos);
+    let linhas_esq = renderizar_quadro_repos(dados, apenas_ativos, cotas.map(|c| c.lido_em));
     let linhas_dir = crate::cotas::renderizar_card(cotas, chrono::Local::now());
     crate::tela::juntar_colunas(&linhas_esq, &linhas_dir, largura_tela)
 }
@@ -617,10 +646,7 @@ pub fn rodar_painel(base: &Path, apenas_ativos: bool, watch: Option<f64>) {
         let cotas_clone = Arc::clone(&cotas_mutex);
         thread::spawn(move || loop {
             // Outro painel aberto pode ter atualizado o cache em disco.
-            let leitura = match crate::cotas::ler_cache(&base_cotas) {
-                Some(c) if crate::cotas::fresca(&base_cotas, &c) => c,
-                _ => crate::cotas::atualizar(&base_cotas),
-            };
+            let leitura = crate::cotas::obter(&base_cotas);
             *cotas_clone.lock().unwrap() = Some(leitura);
             thread::sleep(Duration::from_secs(30));
         });
@@ -747,18 +773,18 @@ mod tests {
             repo_exemplo("projeto-parado", false, Vec::new()),
         ];
 
-        let apenas = renderizar_quadro_repos(&dados, true);
+        let apenas = renderizar_quadro_repos(&dados, true, None);
         let texto = apenas.join("\n");
         assert!(texto.contains("1 em andamento de 2 repositórios"));
         assert!(texto.contains("projeto-ativo"));
         assert!(texto.contains("PR #7"));
         assert!(!texto.contains("projeto-parado"));
 
-        let todos = renderizar_quadro_repos(&dados, false);
+        let todos = renderizar_quadro_repos(&dados, false, None);
         assert!(todos.join("\n").contains("projeto-parado"));
 
         let sem_pendencias =
-            renderizar_quadro_repos(&[repo_exemplo("limpo", false, Vec::new())], true);
+            renderizar_quadro_repos(&[repo_exemplo("limpo", false, Vec::new())], true, None);
         assert!(sem_pendencias
             .iter()
             .any(|l| l.contains("Nenhum projeto com pendências no momento.")));
@@ -766,5 +792,25 @@ mod tests {
 
         let larguras: HashSet<usize> = sem_pendencias.iter().map(|l| largura_visivel(l)).collect();
         assert_eq!(larguras.len(), 1, "{sem_pendencias:#?}");
+    }
+
+    #[test]
+    fn test_renderizar_quadro_repos_exibe_lido_na_barra_de_titulo() {
+        let ts = chrono::Local
+            .with_ymd_and_hms(2026, 12, 18, 9, 56, 0)
+            .unwrap()
+            .timestamp();
+        let ativos = vec![repo_exemplo("voz", true, Vec::new())];
+        let quadro = renderizar_quadro_repos(&ativos, true, Some(ts));
+        assert!(quadro[1].contains("VOZ"));
+        assert!(quadro[1].contains("lido às 09:56"));
+        let larguras: HashSet<usize> = quadro.iter().map(|l| largura_visivel(l)).collect();
+        assert_eq!(larguras.len(), 1, "{quadro:#?}");
+
+        let vazios =
+            renderizar_quadro_repos(&[repo_exemplo("limpo", false, Vec::new())], true, Some(ts));
+        assert!(vazios[1].contains("lido às 09:56"));
+        let larguras_vazios: HashSet<usize> = vazios.iter().map(|l| largura_visivel(l)).collect();
+        assert_eq!(larguras_vazios.len(), 1, "{vazios:#?}");
     }
 }
