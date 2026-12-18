@@ -624,13 +624,20 @@ pub fn calcular_uso_gemini_api(
         let Ok(arquivo) = fs::File::open(&transcript) else {
             continue;
         };
+        let mut ultimo_modelo: Option<String> = None;
         for linha in BufReader::new(arquivo).lines().map_while(Result::ok) {
-            if !linha.contains("\"PLANNER_RESPONSE\"") {
+            let eh_planner = linha.contains("\"PLANNER_RESPONSE\"");
+            let eh_checkpoint = !eh_planner && linha.contains("\"CHECKPOINT\"");
+            if !eh_planner && !eh_checkpoint {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&linha) else {
                 continue;
             };
+            let tipo = v.get("type").and_then(|t| t.as_str());
+            if !matches!(tipo, Some("PLANNER_RESPONSE" | "CHECKPOINT")) {
+                continue;
+            }
             let Some(ts) = v
                 .get("created_at")
                 .and_then(|c| c.as_str())
@@ -641,12 +648,29 @@ pub fn calcular_uso_gemini_api(
             };
             let dentro_janela = janelas.iter().any(|[a, b]| ts >= *a && ts <= *b)
                 || aberta.map(|[a, b]| ts >= a && ts <= b).unwrap_or(false);
+
+            let modelo_linha = v.get("model").and_then(|m| m.as_str());
+            if let Some(m) = modelo_linha {
+                // Só propaga modelos Gemini através de fronteiras de janela para
+                // não contaminar uma sessão `-api` com turnos Claude via OAuth.
+                if dentro_janela || preco_modelo_usd(Some(m)).is_some() {
+                    ultimo_modelo = Some(m.to_string());
+                } else {
+                    ultimo_modelo = None;
+                }
+            }
+
             if ts < desde_timestamp || !dentro_janela {
                 continue;
             }
-            let Some((pin, pout, pcache)) =
-                preco_modelo_usd(v.get("model").and_then(|m| m.as_str()))
-            else {
+            if tipo == Some("CHECKPOINT")
+                && v.get("input_tokens").is_none()
+                && v.get("output_tokens").is_none()
+            {
+                continue;
+            }
+            let modelo_efetivo = modelo_linha.or(ultimo_modelo.as_deref());
+            let Some((pin, pout, pcache)) = preco_modelo_usd(modelo_efetivo) else {
                 continue;
             };
             let tin = v.get("input_tokens").and_then(|t| t.as_u64()).unwrap_or(0);
@@ -1082,6 +1106,105 @@ I1218 09:35:00.100000       1 common.go:575] CLI program exited, shutting down\n
         assert_eq!(resumo.tokens_saida, 10_000);
         // Neon: 0.1M * $3 + 0.01M * $15 = $0.30 + $0.15 = $0.45
         assert!((resumo.custo_usd - 0.45).abs() < 0.0001);
+
+        let _ = fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn test_calcular_uso_inclui_checkpoint_com_modelo_ativo() {
+        let pasta = temp_dir("ckpt-api");
+        let logs = pasta.join("log");
+        let brain = pasta.join("brain");
+        let conv_id = "33333333-3333-3333-3333-333333333333";
+        let conv_dir = brain.join(conv_id).join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let t_oauth_claude = Local
+            .with_ymd_and_hms(2026, 12, 18, 9, 5, 0)
+            .unwrap()
+            .to_rfc3339();
+        let t_api_neon = Local
+            .with_ymd_and_hms(2026, 12, 18, 9, 31, 0)
+            .unwrap()
+            .to_rfc3339();
+        let t_ckpt_neon = Local
+            .with_ymd_and_hms(2026, 12, 18, 9, 32, 0)
+            .unwrap()
+            .to_rfc3339();
+        let t_ckpt_claude = Local
+            .with_ymd_and_hms(2026, 12, 18, 9, 33, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let log_api = format!(
+            "I1218 09:30:00.200000       1 server_oauth.go:382] applyAuthResult: email=, authMethod=gemini_api_key, quotaProject=\n\
+I1218 09:30:01.100000       1 server.go:2274] Sending user message to conversation {conv_id}\n\
+I1218 09:35:00.100000       1 common.go:575] CLI program exited, shutting down\n"
+        );
+        fs::write(logs.join("cli-20261218_093000.log"), log_api).unwrap();
+
+        let linhas = [
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": t_oauth_claude,
+                "model": "claude-opus-5-5-high",
+                "input_tokens": 500_000,
+                "output_tokens": 50_000
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": t_api_neon,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 100_000,
+                "output_tokens": 10_000,
+                "cache_read_tokens": 0
+            })
+            .to_string(),
+            // Compactação após turno Neon não traz "model", deve herdar Neon ($3 / $15 / $0,15).
+            serde_json::json!({
+                "type": "CHECKPOINT",
+                "created_at": t_ckpt_neon,
+                "input_tokens": 10_000,
+                "output_tokens": 10_000,
+                "cache_read_tokens": 1_000_000
+            })
+            .to_string(),
+            // Turno Claude seguido de CHECKPOINT dentro da janela: ambos ignorados.
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": t_ckpt_claude,
+                "model": "claude-opus-5-5-high",
+                "input_tokens": 200_000,
+                "output_tokens": 20_000
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "CHECKPOINT",
+                "created_at": t_ckpt_claude,
+                "input_tokens": 50_000,
+                "output_tokens": 10_000
+            })
+            .to_string(),
+        ];
+        fs::write(conv_dir.join("transcript.jsonl"), linhas.join("\n") + "\n").unwrap();
+
+        let mut estado = EstadoUsoApi::default();
+        atualizar_estado_com_logs(&logs, &brain, &mut estado);
+
+        let inicio = Local
+            .with_ymd_and_hms(2026, 12, 18, 9, 31, 30)
+            .unwrap()
+            .timestamp();
+        // Corte após t_api_neon para provar que t_ckpt_neon ainda herda Neon atravessando o corte.
+        let resumo = calcular_uso_gemini_api(&brain, &estado, inicio);
+        assert_eq!(resumo.requisicoes, 1);
+        assert_eq!(resumo.tokens_entrada, 10_000);
+        assert_eq!(resumo.tokens_saida, 10_000);
+        assert_eq!(resumo.tokens_cache, 1_000_000);
+        // Neon: 0.01M * $3 + 0.01M * $15 + 1M * $0.15 = $0.03 + $0.15 + $0.15 = $0.33
+        assert!((resumo.custo_usd - 0.33).abs() < 0.0001);
 
         let _ = fs::remove_dir_all(&pasta);
     }
