@@ -186,10 +186,21 @@ fn ler_renovacao_claude(texto: &str, agora: DateTime<Local>) -> Option<i64> {
     Some(instante.timestamp())
 }
 
+fn extrair_renovacao_claude(resto: &str, agora: DateTime<Local>) -> Option<i64> {
+    let re_fuso = Regex::new(r"\s*\([^)]*\)\s*$").expect("regex de fuso do /usage");
+    let sem_fuso_fim = re_fuso.replace(resto, "");
+    let trecho_resets = sem_fuso_fim
+        .split('·')
+        .map(str::trim)
+        .find_map(|parte| parte.strip_prefix("resets "))?;
+    let horario = re_fuso.replace(trecho_resets, "");
+    ler_renovacao_claude(horario.trim(), agora)
+}
+
 /// Lê o texto do `claude -p /usage`.
 pub fn ler_claude(texto: &str, agora: DateTime<Local>) -> Provedor {
     let re = Regex::new(
-        r"(?m)^Current (session|week \(([^)]+)\)): (\d+)% used(?: · resets (.+?))?(?: \([^)]*\))?\s*$",
+        r"(?m)^Current (session|week \(([^)]+)\)): (\d+)% used((?:\s+·\s+[^\r\n]*|\s+\([^)]*\))*)\s*$",
     )
     .expect("regex do /usage");
     let mut janelas = Vec::new();
@@ -205,7 +216,7 @@ pub fn ler_claude(texto: &str, agora: DateTime<Local>) -> Provedor {
             usado,
             renova: c
                 .get(4)
-                .and_then(|r| ler_renovacao_claude(r.as_str(), agora)),
+                .and_then(|r| extrair_renovacao_claude(r.as_str(), agora)),
             detalhe: None,
         });
     }
@@ -1242,6 +1253,32 @@ What's contributing to your usage?";
         assert_eq!(j[0].renova, Some(em(2026, 10, 29, 6, 10).timestamp()));
         assert_eq!((j[1].rotulo.as_str(), j[1].usado), ("Semana", 65));
         assert_eq!(j[1].renova, Some(em(2026, 11, 3, 19, 0).timestamp()));
+    }
+
+    #[test]
+    fn test_ler_claude_com_tempo_decorrido_e_sem_resets() {
+        let usage_novo = "You are currently using your subscription to power your Claude Code usage
+
+Current session: 5% used · 21m of 5h · resets Dec 18 at 2:10pm (America/Sao_Paulo)
+Current week (all models): 1% used · day 3 of 7 · resets Dec 22 at 7pm (America/Sao_Paulo)
+Current week (Sonnet only): 12% used · day 3 of 7 (America/Sao_Paulo)";
+
+        let agora = em(2026, 12, 18, 9, 30);
+        let p = ler_claude(usage_novo, agora);
+        assert_eq!(p.erro, None);
+        assert!(provedor_ativo(&p));
+
+        let j = &p.grupos[0].janelas;
+        assert_eq!(j.len(), 3);
+        assert_eq!((j[0].rotulo.as_str(), j[0].usado), ("5h", 5));
+        assert_eq!(j[0].renova, Some(em(2026, 12, 18, 14, 10).timestamp()));
+        assert_eq!((j[1].rotulo.as_str(), j[1].usado), ("Semana", 1));
+        assert_eq!(j[1].renova, Some(em(2026, 12, 22, 19, 0).timestamp()));
+        assert_eq!(
+            (j[2].rotulo.as_str(), j[2].usado),
+            ("Semana Sonnet only", 12)
+        );
+        assert_eq!(j[2].renova, None);
     }
 
     #[test]
