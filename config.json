@@ -18,5 +18,13 @@
     "ativo": true,
     "min_segundos": 0,
     "palavras": 40
+  },
+  "api_gemini": {
+    "ativo": true,
+    "limite": 90.0,
+    "usado_inicial": 19.24,
+    "moeda": "R$",
+    "cotacao_usd": 5.935,
+    "data_inicio": "2026-12-18T12:56:07Z"
   }
 }
